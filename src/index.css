@@ -1063,6 +1063,77 @@ textarea {
   gap: 8px;
 }
 
+.pending-review-dialog {
+  width: min(720px, calc(100vw - 32px));
+  max-height: 90vh;
+  padding: 0;
+  overflow: auto;
+  color: var(--on-surface);
+  background: var(--surface-lowest);
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-md);
+}
+
+.pending-review-dialog::backdrop {
+  background: rgba(6, 19, 33, 0.45);
+}
+
+.pending-review-dialog .card-header {
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--outline-variant);
+}
+
+.pending-review-dialog .pending-review-warning,
+.pending-review-dialog .pending-review-status {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.pending-review-dialog .pending-review-warning {
+  color: var(--on-warning-container);
+  background: var(--warning-container);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+}
+
+.pending-review-dialog .pending-review-status {
+  color: var(--error);
+}
+
+.pending-review-details {
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+}
+
+.pending-review-details > summary {
+  color: var(--primary);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.pending-review-details h3 {
+  margin: 12px 0 6px;
+  font-size: 13px;
+}
+
+.pending-review-details pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 24vh;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  background: var(--surface-low);
+  border-radius: var(--radius-sm);
+  font: 12px/1.45 var(--font-mono);
+}
+
+.pending-review-dialog .modal-footer {
+  flex-wrap: wrap;
+}
+
 .form-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

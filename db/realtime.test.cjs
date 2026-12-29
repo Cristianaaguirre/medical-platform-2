@@ -171,13 +171,17 @@ async function session(b,id,home=false){
  const loser=winner==='71'?s:a
  assert.equal(state.rows[2].revision,4)
  assert.notEqual(await weight(loser).inputValue(),winner)
+ const pendingWeight=await weight(loser).inputValue()
+ state.rows[2].body.vitals.height='170'
+ state.rows[2].revision++
+ state.rows[2].seq=++cursor
  await loser.getByText('Revisar pendientes',{exact:true}).click()
- loser.removeAllListeners('dialog')
- loser.once('dialog',d=>d.accept())
- await loser.getByText('Descartar este cambio local').click()
- await loser.waitForTimeout(400)
- assert.equal(await weight(loser).inputValue(),winner)
- console.log('OK: conflicto explícito sin sobrescribir y revisión local')
+ await loser.getByText('Guardar mi versión',{exact:true}).click()
+ await loser.waitForTimeout(500)
+ assert.equal(state.rows[2].body.vitals.weight,pendingWeight)
+ assert.equal(state.rows[2].body.vitals.height,'170')
+ assert.equal(await weight(loser).inputValue(),pendingWeight)
+ console.log('OK: guardar la versión pendiente conserva cambios remotos en otros campos')
  state.permissions.secretaria.editEvolution=true
  refresh()
  await a.waitForTimeout(600)

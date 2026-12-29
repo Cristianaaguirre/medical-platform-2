@@ -94,6 +94,20 @@ function merge(change:Change,current:Body|null){
  }
  throw Error('Conflicto en '+change.kind+' · '+change.id)
 }
+function preserveLocalChanges(before:unknown,local:unknown,remote:unknown):unknown{
+ if(equal(before,local))return structuredClone(remote)
+ const record=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)
+ if(record(before)&&record(local)&&record(remote)){
+  const result=structuredClone(remote)
+  for(const key of new Set([...Object.keys(before),...Object.keys(local)])){
+   if(equal(before[key],local[key]))continue
+   if(!Object.prototype.hasOwnProperty.call(local,key))delete result[key]
+   else result[key]=preserveLocalChanges(before[key],local[key],remote[key])
+  }
+  return result
+ }
+ return structuredClone(local)
+}
 
 export class Cloud {
  data:AppData
@@ -362,31 +376,109 @@ export class Cloud {
     const remote=fresh.rows.find(r=>r.kind===item.kind&&r.body.id===item.id)?.body||null
     const show=(body:Body|null)=>JSON.stringify(body,(k,v)=>k==='fileDataUrl'?'[archivo]':v,2)
     const dialog=document.createElement('dialog')
-    dialog.style.cssText='margin:auto;padding:24px;width:80vw;border-radius:12px'
-    const pre=document.createElement('pre')
-    pre.style.cssText='white-space:pre-wrap;max-height:60vh;overflow:auto'
-    pre.textContent='Tu cambio pendiente\n'+show(item.body)+'\n\nEn Supabase\n'+show(remote)
-    dialog.append(pre)
-    for(const label of ['Conservar pendiente','Descartar este cambio local']){
-     const btn=document.createElement('button')
-     btn.className='btn btn-secondary'
-     btn.textContent=label
-     btn.onclick=()=>{
-      if(label.startsWith('Descartar')&&this.pending[0]===item&&!this.busy&&confirm('¿Descartar definitivamente este cambio local?')){
-       const previous=this.data.consultations.find(c=>c.id===this.active)
-       this.pending.shift()
-       this.persist()
-       this.install(fresh)
-       const restored=this.data.consultations.find(c=>c.id===this.active)
-       if(previous&&restored&&item.kind==='consultations'&&item.id===this.active)
-         this.room?.changed(previous,restored)
-       this.notify()
-       void this.sync()
-      }
-      dialog.close()
-     }
-     dialog.append(btn)
+    dialog.className='pending-review-dialog'
+    const header=document.createElement('header')
+    header.className='card-header'
+    const heading=document.createElement('h2')
+    heading.className='card-title'
+    heading.textContent='Revisar cambios pendientes'
+    header.append(heading)
+    const body=document.createElement('section')
+    body.className='modal-body'
+    const explanation=document.createElement('p')
+    explanation.textContent='Podés guardar tu versión pendiente. Se conservarán los cambios de Supabase en los demás campos; si ambos cambiaron el mismo campo, prevalecerá tu versión.'
+    const warning=document.createElement('p')
+    warning.className='pending-review-warning'
+    const remoteConsultation=item.kind==='consultations'&&remote&&'status' in remote?remote as Consultation:null
+    const closed=remoteConsultation?.status==='closed'
+    const deleted=!!item.before&&!remote
+    warning.textContent=closed
+      ?'Esta consulta ya fue finalizada en otro equipo. No se puede guardar sobre una consulta cerrada.'
+      :deleted
+        ?'Este registro ya no existe en Supabase. No se puede guardar automáticamente sobre un registro eliminado.'
+        :'La versión pendiente se conserva en este equipo hasta que se guarde o se descarte.'
+    const details=document.createElement('details')
+    details.className='pending-review-details'
+    const summary=document.createElement('summary')
+    summary.textContent='Ver detalle de las versiones'
+    details.append(summary)
+    for(const [label,value] of [['Tu versión pendiente',item.body],['Versión actual en Supabase',remote]] as const){
+     const section=document.createElement('section')
+     const title=document.createElement('h3')
+     title.textContent=label
+     const pre=document.createElement('pre')
+     pre.textContent=show(value)
+     section.append(title,pre)
+     details.append(section)
     }
+    const status=document.createElement('p')
+    status.className='pending-review-status'
+    status.setAttribute('role','status')
+    body.append(explanation,warning,details,status)
+    const footer=document.createElement('footer')
+    footer.className='modal-footer'
+    const save=document.createElement('button')
+    save.className='btn btn-primary'
+    save.textContent='Guardar mi versión'
+    save.disabled=closed||deleted
+    save.onclick=async()=>{
+     if(this.busy)return
+     const index=this.pending.indexOf(item)
+     if(index<0){status.textContent='El pendiente cambió. Cerrá esta ventana y volvé a revisarlo.';return}
+     save.disabled=true
+     this.busy=true
+     this.notify()
+     try{
+      const latest=await readSnapshot(this.snap)
+      const current=latest.rows.find(r=>r.kind===item.kind&&r.body.id===item.id)?.body||null
+      const currentConsultation=item.kind==='consultations'&&current&&'status' in current?current as Consultation:null
+      if(currentConsultation?.status==='closed')throw Error('Esta consulta ya fue finalizada en otro equipo; no se puede guardar sobre ella.')
+      if(item.before&&!current)throw Error('Este registro ya no existe en Supabase; no se puede guardar automáticamente.')
+      const rebased:Change={...item,before:current,body:preserveLocalChanges(item.before,item.body,current) as Body|null,adopted:undefined}
+      const pending=this.pending.slice()
+      pending[index]=rebased
+      if(this.cache){
+       await this.cache.save(pending,latest)
+       await this.cache.flush()
+      }else localStorage.setItem(this.key,JSON.stringify(pending))
+      this.pending=pending
+      this.install(latest)
+      await this.cache?.flush()
+      this.busy=false
+      this.notify()
+      if(await this.sync())dialog.close()
+      else status.textContent=(this.status||'No se pudo confirmar el guardado.')+' Tu versión sigue pendiente y no se descartó.'
+     }catch(e){status.textContent=message(e)}
+     finally{
+      this.busy=false
+      save.disabled=closed||deleted
+      this.notify()
+     }
+    }
+    const keep=document.createElement('button')
+    keep.className='btn btn-secondary'
+    keep.textContent='Dejar pendiente'
+    keep.onclick=()=>dialog.close()
+    const discard=document.createElement('button')
+    discard.className='btn btn-danger-outline'
+    discard.textContent='Descartar este cambio local'
+    discard.onclick=()=>{
+     const index=this.pending.indexOf(item)
+     if(index>=0&&!this.busy&&confirm('¿Descartar definitivamente este cambio local?')){
+      const previous=this.data.consultations.find(c=>c.id===this.active)
+      this.pending.splice(index,1)
+      this.persist()
+      this.install(fresh)
+      const restored=this.data.consultations.find(c=>c.id===this.active)
+      if(previous&&restored&&item.kind==='consultations'&&item.id===this.active)
+        this.room?.changed(previous,restored)
+      this.notify()
+      void this.sync()
+     }
+     dialog.close()
+    }
+    footer.append(discard,keep,save)
+    dialog.append(header,body,footer)
     dialog.onclose=()=>dialog.remove()
     document.body.append(dialog)
     dialog.showModal()
