@@ -1,0 +1,201 @@
+// Run after npm run build with playwright-core and Edge. All network calls intercepted.
+const {chromium}=require('playwright-core'),fs=require('fs'),assert=require('node:assert/strict')
+const date=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Argentina/Buenos_Aires'}).format(new Date())
+const permissions={manageAgenda:true,editVitals:true,editEvolution:true,finalizeConsultation:true,manageUsers:true}
+const patient={id:'p',name:'Paciente ficticio',initials:'PF',coverages:[],notes:[],studies:[],medications:[],antecedents:{},birthDate:'01/01/1990'}
+const appointment={id:'a',patientId:'p',date,status:'En espera',time:'10:30',consultationId:'con-test'}
+const consult={id:'con-test',patientId:'p',appointmentId:'a',title:'Prueba',date,status:'open',vitals:{bloodPressure:'',weight:'',height:''},evolution:''}
+const state={clinic:'demo',permissions:{medica:permissions,secretaria:{...permissions,editEvolution:false,finalizeConsultation:false,manageUsers:false}},
+ users:['medica','secretaria'].map(role=>({role,name:role,id:role,active:true})),
+ rows:[patient,appointment,consult].map((body,i)=>({body,kind:['patients','appointments','consultations'][i],revision:1}))}
+let cursor=0, broadcasts=0, fullReads=0
+const sockets=new Map()
+function event(ws,topic,name,payload){
+ const ref=sockets.get(ws)?.topics.get(topic)
+ if(ref)ws.send(JSON.stringify([ref,null,topic,name,payload]))
+}
+const main='realtime:gm12:demo'
+function refresh(){for(const ws of sockets.keys())event(ws,main,'broadcast',{type:'broadcast',event:'refresh',payload:{}})}
+function join(ws,id){
+ const info={topics:new Map(),id}
+ sockets.set(ws,info)
+ ws.onClose(()=>sockets.delete(ws))
+ ws.onMessage(raw=>{
+  if(Buffer.isBuffer(raw)){
+   broadcasts++
+   const offset=7+raw[1]+raw[2],topic=raw.toString('utf8',offset,offset+raw[3])
+   const payload=JSON.parse(raw.subarray(offset+raw[3]+raw[4]+raw[5]).toString())
+   assert.ok(topic.startsWith(main+':con-test:'))
+   for(const peer of sockets.keys())if(peer!==ws)event(peer,topic,'broadcast',{type:'broadcast',event:'draft',payload})
+   return
+  }
+  const [jr,r,t,e,p]=JSON.parse(raw)
+  if(e==='phx_join'){assert.equal(p.config.private,true);info.topics.set(t,jr)}
+  if(e==='phx_leave')info.topics.delete(t)
+  ws.send(JSON.stringify([jr,r,t,'phx_reply',{status:'ok',response:{}}]))
+  if(e==='presence'){
+   info.meta=p.payload
+   const members=Object.fromEntries([...sockets.values()].filter(v=>v.meta).map(v=>[v.id,{metas:[{...v.meta,phx_ref:v.id+v.meta.room}]}]))
+   for(const peer of sockets.keys())event(peer,t,'presence_state',members)
+  }
+ })
+}
+async function session(b,id,home=false){
+ const p=await b.newPage()
+ p.setDefaultTimeout(5500)
+ p.on('pageerror',e=>console.error(e.message))
+ p.on('dialog',async d=>{console.log(d.message());await d.dismiss()})
+ await p.routeWebSocket('**/*',ws=>join(ws,id))
+ await p.route('**/*',async route=>{
+  const req=route.request(),u=new URL(req.url())
+  if(u.hostname==='localhost'){
+   const f='dist'+(u.pathname==='/'?'/index.html':u.pathname)
+   return fs.existsSync(f)?route.fulfill({path:f}):route.abort()
+  }
+  if(u.pathname.endsWith('/token'))return route.fulfill({json:{user:{id},access_token:'fake',refresh_token:'fake',expires_in:3600,token_type:'bearer'}})
+  if(u.pathname.endsWith('gm12_delta')){
+   const seq=req.postDataJSON().since_seq
+   if(seq===null)fullReads++
+   const rows=state.rows.filter(row=>seq===null||row.seq>Number(seq))
+   return route.fulfill({json:{...state,rows,cursor:String(cursor),full:seq===null,removed:[]}})
+  }
+  if(u.pathname.endsWith('gm12_read'))return route.fulfill({json:state})
+  if(u.pathname.endsWith('gm12_save')){
+   for(const x of req.postDataJSON().changes){
+    let row=state.rows.find(y=>y.kind===x.kind&&y.body.id===x.id)
+    if(!row&&x.revision===0){row={kind:x.kind,revision:0};state.rows.push(row)}
+    if(x.revision!==row.revision)return route.fulfill({status:400,json:{message:'Conflicto de revisión'}})
+    row.body=x.body;row.revision++;row.seq=++cursor
+   }
+   refresh()
+   return route.fulfill({status:204})
+  }
+  return route.abort()
+ })
+ await p.goto('http://localhost/')
+ await p.locator('[name=email]').fill(id+'@example.org')
+ await p.locator('[name=password]').fill('ficticia')
+ await p.getByText('Ingresar',{exact:true}).click()
+ if(home){await p.getByText('Iniciar consulta').waitFor();return p}
+ await p.getByText('Abrir borrador').click()
+ await p.getByText('En vivo',{exact:true}).waitFor()
+ return p
+}
+;(async()=>{
+ const b=await chromium.launch({channel:'msedge',headless:true})
+ try{
+ if(process.env.TEST_HOME){
+   state.rows.pop()
+   appointment.status=process.env.TEST_HOME
+   delete appointment.consultationId
+   const pages=await Promise.all(['medica','secretaria'].map(id=>session(b,id,true)))
+   await pages[0].waitForTimeout(400)
+   await Promise.all(pages.map(p=>p.getByText('Iniciar consulta').click()))
+   await Promise.all(pages.map(p=>p.getByText('Médica y Secretaría en línea').waitFor()))
+   assert.equal(state.rows.length,3)
+   assert.equal(state.rows[1].body.consultationId,state.rows[2].body.id)
+   assert.equal(state.rows[1].body.status,'En espera')
+   console.log('OK: inicio simultáneo, borrador único',process.env.TEST_HOME)
+   return
+ }
+ const a=await session(b,'medica')
+ await a.locator('textarea[rows="13"]').fill('solo')
+ await a.waitForTimeout(450)
+ assert.equal(broadcasts,0)
+ await a.locator('textarea[rows="13"]').fill('')
+ const s=await session(b,'secretaria')
+ assert.equal(fullReads,2)
+ console.log('OK: solo editor, cero broadcasts')
+ await a.getByText('Médica y Secretaría en línea').waitFor()
+ const text=p=>p.locator('textarea[rows="13"]'),weight=p=>p.getByPlaceholder('63.1 kg')
+ const close=p=>p.getByText('Finalizar consulta',{exact:true})
+ assert.ok(await text(s).isDisabled())
+ await Promise.all([weight(s).fill('62'),text(a).fill('Prueba clínica')])
+ await a.waitForTimeout(550)
+ assert.equal(await text(s).inputValue(),'Prueba clínica')
+ assert.equal(await weight(a).inputValue(),'62')
+ assert.equal(state.rows[2].revision,1)
+ assert.ok(await close(a).isDisabled())
+ assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('gm12:demo:medica'))[0].body.vitals.weight),'')
+ console.log('OK: presencia, vistas previas en ambos sentidos y cola aislada')
+ await a.waitForTimeout(3100)
+ assert.equal(state.rows[2].body.vitals.weight,'62')
+ assert.equal(state.rows[2].body.evolution,'Prueba clínica')
+ assert.equal(state.rows[2].revision,3)
+ await Promise.all([weight(a).fill('71'),weight(s).fill('72')])
+ await a.waitForTimeout(550)
+ assert.equal(await weight(a).inputValue(),'71')
+ assert.equal(await weight(s).inputValue(),'72')
+ assert.ok(await close(a).isDisabled())
+ await a.waitForTimeout(3000)
+ const winner=state.rows[2].body.vitals.weight
+ assert.ok(['71','72'].includes(winner))
+ const loser=winner==='71'?s:a
+ assert.equal(state.rows[2].revision,4)
+ assert.notEqual(await weight(loser).inputValue(),winner)
+ await loser.getByText('Revisar pendientes',{exact:true}).click()
+ loser.removeAllListeners('dialog')
+ loser.once('dialog',d=>d.accept())
+ await loser.getByText('Descartar este cambio local').click()
+ await loser.waitForTimeout(400)
+ assert.equal(await weight(loser).inputValue(),winner)
+ console.log('OK: conflicto explícito sin sobrescribir y revisión local')
+ state.permissions.secretaria.editEvolution=true
+ refresh()
+ await a.waitForTimeout(600)
+ assert.ok(await text(s).isEnabled())
+ const initial=state.rows[2].body.evolution
+ const combined='Inicio · '+initial+' · fin'
+ await Promise.all([text(a).fill('Inicio · '+initial),text(s).fill(initial+' · fin')])
+ await s.waitForTimeout(600)
+ for(const page of [a,s]){
+  assert.ok(await text(page).isEnabled())
+  assert.equal(await text(page).inputValue(),combined)
+ }
+ assert.equal(await text(s).evaluate(el=>el.selectionStart),combined.length)
+ assert.equal(state.rows[2].body.evolution,initial)
+ await a.waitForTimeout(3000)
+ assert.equal(state.rows[2].body.evolution,combined)
+ console.log('OK: escritura simultánea en ambos extremos y cursor')
+ await text(a).fill(combined+' hoy')
+ await s.waitForTimeout(400)
+ assert.equal(await text(s).inputValue(),combined+' hoy')
+ assert.ok(await text(s).isEnabled())
+ await text(s).press('Control+End')
+ await text(s).press('!')
+ await a.waitForTimeout(450)
+ assert.equal(await text(a).inputValue(),combined+' hoy!')
+ await a.waitForTimeout(3000)
+ assert.equal(state.rows[2].body.evolution,combined+' hoy!')
+ console.log('OK: continuar un borrador sin esperar el guardado')
+ const prior=state.rows[2].body.evolution
+ const first=prior+' Seguimiento en siete días. Paciente estable.'
+ await text(a).fill(first)
+ await a.getByText('Guardar',{exact:true}).click()
+ await s.waitForTimeout(600)
+ assert.equal(await text(s).inputValue(),first)
+ await Promise.all([text(a).fill(first.replace('siete','dos')),text(s).fill(first.replace('siete','tres'))])
+ await s.waitForTimeout(550)
+ assert.ok(await text(s).isEnabled())
+ assert.ok(await text(a).isEnabled())
+ assert.ok(await close(a).isDisabled())
+ await s.waitForTimeout(3000)
+ const confirmed=state.rows[2].body.evolution
+ assert.ok([first.replace('siete','dos'),first.replace('siete','tres')].includes(confirmed))
+ const pending=confirmed.includes('dos días')?s:a
+ assert.notEqual(await text(pending).inputValue(),confirmed)
+ await pending.getByText('Revisar pendientes',{exact:true}).click()
+ pending.removeAllListeners('dialog')
+ pending.once('dialog',d=>d.accept())
+ await pending.getByText('Descartar este cambio local').click()
+ await pending.waitForTimeout(500)
+ assert.equal(await text(pending).inputValue(),confirmed)
+ console.log('OK: Guardar, texto compacto y revisión de cambios superpuestos')
+ await close(a).click()
+ await s.getByText('Finalizada',{exact:true}).first().waitFor()
+ assert.ok(await weight(s).isDisabled())
+ assert.equal(fullReads,2)
+ assert.equal(state.rows[1].body.status,'Atendido')
+ console.log('OK: guardado concurrente, agenda y cierre remoto')
+ }finally{await b.close()}
+})()
