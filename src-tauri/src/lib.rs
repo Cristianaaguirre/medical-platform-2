@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection};
 use std::fs;
 use std::path::PathBuf;
+use std::path::Path;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
@@ -67,16 +68,79 @@ fn save_local_state(app: AppHandle, payload: String, updated_at: String) -> Resu
     Ok(())
 }
 
-#[tauri::command]
-fn open_study_native(
-    app: AppHandle,
-    file_name: String,
-    data_url: String,
-) -> Result<(), String> {
-    let extension = file_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+fn study_cache_path(root: &Path, cache_key: &str, file_name: &str) -> Result<PathBuf, String> {
+    if cache_key.is_empty()
+        || cache_key.len() > 128
+        || !cache_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("Identificador de caché de estudio inválido".to_string());
+    }
+
+    let extension = file_name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if !matches!(extension.as_str(), "pdf" | "png" | "jpg" | "jpeg" | "txt") {
         return Err("Formato no permitido".to_string());
     }
+
+    let safe_name: String = file_name
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        format!("estudio.{extension}")
+    } else {
+        safe_name
+    };
+    let directory = root.join("estudios").join(cache_key);
+    fs::create_dir_all(&directory)
+        .map_err(|e| format!("No se pudo crear la caché local de estudios: {e}"))?;
+    Ok(directory.join(safe_name))
+}
+
+fn study_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_cache_dir()
+        .map_err(|e| format!("No se pudo obtener la carpeta de caché: {e}"))
+}
+
+#[tauri::command]
+fn open_cached_study(
+    app: AppHandle,
+    cache_key: String,
+    file_name: String,
+) -> Result<bool, String> {
+    let path = study_cache_path(&study_cache_root(&app)?, &cache_key, &file_name)?;
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            app.opener()
+                .open_path(path.to_string_lossy().to_string(), None::<&str>)
+                .map_err(|e| format!("No se pudo abrir el estudio local: {e}"))?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("No se pudo leer la caché local del estudio: {error}")),
+    }
+}
+
+#[tauri::command]
+fn open_study_native(
+    app: AppHandle,
+    cache_key: String,
+    file_name: String,
+    data_url: String,
+) -> Result<(), String> {
     let base64_data = data_url
         .split_once(',')
         .map(|(_, b64)| b64)
@@ -86,33 +150,9 @@ fn open_study_native(
         .decode(base64_data.trim())
         .map_err(|e| format!("No se pudo decodificar el archivo: {e}"))?;
 
-    let safe_name: String = file_name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("No se pudo obtener caché temporal: {e}"))?
-        .join("estudios");
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("No se pudo crear carpeta de estudios: {e}"))?;
-
-    let file_path = dir.join(if safe_name.is_empty() {
-        "estudio".to_string()
-    } else {
-        safe_name
-    });
-
+    let file_path = study_cache_path(&study_cache_root(&app)?, &cache_key, &file_name)?;
     fs::write(&file_path, bytes)
-        .map_err(|e| format!("No se pudo escribir el archivo temporal: {e}"))?;
+        .map_err(|e| format!("No se pudo guardar el estudio en la caché local: {e}"))?;
 
     app.opener()
         .open_path(file_path.to_string_lossy().to_string(), None::<&str>)
@@ -121,14 +161,37 @@ fn open_study_native(
     Ok(())
 }
 
+#[cfg(test)]
+mod study_cache_tests {
+    use super::study_cache_path;
+    use std::path::Path;
+
+    #[test]
+    fn study_cache_path_is_stable_and_scoped_by_study() {
+        let root = std::env::temp_dir().join(format!(
+            "gestion-medica-study-cache-test-{}",
+            std::process::id()
+        ));
+        let first = study_cache_path(&root, "s-study-one", "imagen.jpg").unwrap();
+        let same = study_cache_path(&root, "s-study-one", "imagen.jpg").unwrap();
+        let other = study_cache_path(&root, "s-study-two", "imagen.jpg").unwrap();
+
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert!(first.starts_with(Path::new(&root).join("estudios")));
+        assert!(study_cache_path(&root, "../outside", "imagen.jpg").is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             cache::cache_read, cache::cache_write, load_local_state,
-            save_local_state,
-            open_study_native
+            save_local_state, open_cached_study, open_study_native
         ])
         .run(tauri::generate_context!())
         .expect("Error al iniciar Gestión Médica");

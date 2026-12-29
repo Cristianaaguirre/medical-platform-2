@@ -59,6 +59,7 @@ export interface StudyDocument {
   fileType?: string
   fileDataUrl?: string
   path?:string
+  storageProvider?:'supabase'|'r2'
   uploadedBy: string
   flagged?: boolean
 }

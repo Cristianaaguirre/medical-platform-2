@@ -1,5 +1,5 @@
-import {db} from '../cloud'
 import { StudyDocument } from '../types'
+import {downloadStudyFile} from '../studyStorage'
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -13,13 +13,36 @@ function isTauriRuntime(): boolean {
 export async function openStudyWithDefaultViewer(
   study: StudyDocument,
 ): Promise<'opened' | 'no-file' | 'error'> {
+  const fileName=study.fileName || study.title
+  if(isTauriRuntime()){
+    try{
+      const {invoke}=await import('@tauri-apps/api/core')
+      if(study.fileDataUrl){
+        await invoke('open_study_native',{
+          cacheKey:study.id,
+          fileName,
+          dataUrl:study.fileDataUrl,
+        })
+        return 'opened'
+      }
+      if(await invoke<boolean>('open_cached_study',{cacheKey:study.id,fileName}))
+        return 'opened'
+      if(!study.path)return 'no-file'
+      const blob=await downloadStudyFile(study.path,study.storageProvider)
+      const dataUrl=await new Promise<string>((resolve,reject)=>{
+        const reader=new FileReader()
+        reader.onload=()=>resolve(String(reader.result))
+        reader.onerror=reject
+        reader.readAsDataURL(blob)
+      })
+      await invoke('open_study_native',{cacheKey:study.id,fileName,dataUrl})
+      return 'opened'
+    }catch{return 'error'}
+  }
+
   if(study.path){
     try{
-      const {data,error}=await db.storage.from('gm12-studies').createSignedUrl(study.path,60)
-      if(error||!data)return 'error'
-      const response=await fetch(data.signedUrl)
-      if(!response.ok)return 'error'
-      const blob=await response.blob()
+      const blob=await downloadStudyFile(study.path,study.storageProvider)
       const fileDataUrl=await new Promise<string>((resolve,reject)=>{
         const reader=new FileReader()
         reader.onload=()=>resolve(String(reader.result))
@@ -31,19 +54,6 @@ export async function openStudyWithDefaultViewer(
   }
   if (!study.fileDataUrl) {
     return 'no-file'
-  }
-
-  if (isTauriRuntime()) {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      await invoke('open_study_native', {
-        fileName: study.fileName || study.title,
-        dataUrl: study.fileDataUrl,
-      })
-      return 'opened'
-    } catch {
-      return 'error'
-    }
   }
 
   try {

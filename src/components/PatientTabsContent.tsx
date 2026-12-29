@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
@@ -26,6 +26,22 @@ import { openStudyWithDefaultViewer } from '../utils/openStudy'
 import { StatusPill } from './StatusPill'
 
 const STUDY_CATEGORIES: StudyCategory[] = ['Laboratorio', 'Documento', 'Imágenes', 'Otro']
+const MAX_STUDY_FILE_BYTES = 4 * 1024 * 1024
+const MAX_JPEG_SOURCE_BYTES = 20 * 1024 * 1024
+type StudyImagePreview = { dataUrl:string, size:number, width:number, height:number }
+
+function readDataUrl(file:Blob):Promise<string>{
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader()
+    reader.onload=()=>typeof reader.result==='string'?resolve(reader.result):reject(Error('No se pudo leer el archivo.'))
+    reader.onerror=()=>reject(Error('No se pudo leer el archivo.'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function formatFileSize(size:number){
+  return size<1024*1024?`${Math.max(1,Math.round(size/1024))} KB`:`${(size/(1024*1024)).toFixed(2)} MB`
+}
 
 const ANTECEDENT_FIELDS: Array<{ key: keyof PatientAntecedents; label: string; placeholder: string }> = [
   { key: 'familiares', label: 'Familiares', placeholder: 'Antecedentes hereditarios o familiares...' },
@@ -97,9 +113,16 @@ export function PatientTabsContent({
   const [studySummary, setStudySummary] = useState('')
   const [studyFileName, setStudyFileName] = useState('')
   const [studyFileType, setStudyFileType] = useState('')
+  const [studyFileSize, setStudyFileSize] = useState(0)
   const [studyFileDataUrl, setStudyFileDataUrl] = useState('')
+  const [studyOriginalPreview, setStudyOriginalPreview] = useState<StudyImagePreview>()
+  const [studyOptimizedPreview, setStudyOptimizedPreview] = useState<StudyImagePreview>()
+  const [studyUsingOptimized, setStudyUsingOptimized] = useState(false)
+  const [studyProcessing, setStudyProcessing] = useState(false)
+  const [studyCompressionMessage, setStudyCompressionMessage] = useState('')
   const [studyError, setStudyError] = useState('')
   const [studyFeedback, setStudyFeedback] = useState('')
+  const studyFileRequest=useRef(0)
 
   // Medications state
   const [showMedForm, setShowMedForm] = useState(false)
@@ -121,34 +144,97 @@ export function PatientTabsContent({
   const [noteTitle, setNoteTitle] = useState('')
   const [noteContent, setNoteContent] = useState('')
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
-    if (!file) {
-      setStudyFileName('')
-      setStudyFileType('')
-      setStudyFileDataUrl('')
-      return
-    }
+    const request=++studyFileRequest.current
+    setStudyFileName('')
+    setStudyFileType('')
+    setStudyFileSize(0)
     setStudyFileDataUrl('')
-    if(!/\.(pdf|png|jpe?g|txt)$/i.test(file.name)){setStudyError('Elegí un PDF, PNG, JPG o TXT.');return}
-    if (file.size > 4 * 1024 * 1024) {
-      setStudyError('El archivo supera los 4 MB permitidos en esta versión local.')
+    setStudyOriginalPreview(undefined)
+    setStudyOptimizedPreview(undefined)
+    setStudyUsingOptimized(false)
+    setStudyCompressionMessage('')
+    setStudyError('')
+    if (!file) {
+      setStudyProcessing(false)
       return
     }
-    setStudyError('')
-    setStudyFileName(file.name)
-    setStudyFileType(file.type)
-    const reader = new FileReader()
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setStudyFileDataUrl(reader.result)
-      }
+    if(!/\.(pdf|png|jpe?g|txt)$/i.test(file.name)){setStudyError('Elegí un PDF, PNG, JPG o TXT.');return}
+    const fileType=file.type||(/\.(jpe?g)$/i.test(file.name)?'image/jpeg':/\.(png)$/i.test(file.name)?'image/png':'application/octet-stream')
+    if (file.size > (fileType==='image/jpeg'?MAX_JPEG_SOURCE_BYTES:MAX_STUDY_FILE_BYTES)) {
+      setStudyError(fileType==='image/jpeg'
+        ?'El JPG supera los 20 MB permitidos para preparar la vista previa.'
+        :'El archivo supera los 4 MB permitidos en esta versión local.')
+      return
     }
-    reader.readAsDataURL(file)
+    setStudyProcessing(true)
+    setStudyFileName(file.name)
+    setStudyFileSize(file.size)
+    setStudyFileType(fileType)
+    try{
+      const originalDataUrl=await readDataUrl(file)
+      if(request!==studyFileRequest.current)return
+      setStudyFileDataUrl(file.size<=MAX_STUDY_FILE_BYTES?originalDataUrl:'')
+      if(fileType==='image/jpeg'){
+        const bitmap=await createImageBitmap(file)
+        try{
+          if(request!==studyFileRequest.current)return
+          if(bitmap.width*bitmap.height>20_000_000)throw Error('La imagen supera los 20 megapíxeles permitidos para preparar una vista previa.')
+          const canvas=document.createElement('canvas')
+          canvas.width=bitmap.width
+          canvas.height=bitmap.height
+          const context=canvas.getContext('2d')
+          if(!context)throw Error('No se pudo preparar la vista previa.')
+          context.drawImage(bitmap,0,0)
+          const optimizedBlob=await new Promise<Blob>((resolve,reject)=>{
+            canvas.toBlob(result=>result?resolve(result):reject(Error('No se pudo comprimir la imagen.')),'image/jpeg',0.88)
+          })
+          if(request!==studyFileRequest.current)return
+          const original={dataUrl:originalDataUrl,size:file.size,width:bitmap.width,height:bitmap.height}
+          setStudyOriginalPreview(original)
+          if(optimizedBlob.size<file.size&&optimizedBlob.size<=MAX_STUDY_FILE_BYTES){
+            const optimizedDataUrl=await readDataUrl(optimizedBlob)
+            if(request!==studyFileRequest.current)return
+            setStudyOptimizedPreview({dataUrl:optimizedDataUrl,size:optimizedBlob.size,width:bitmap.width,height:bitmap.height})
+            setStudyCompressionMessage('La versión optimizada conserva las dimensiones, pero puede modificar detalles finos y quitar metadatos del JPG. Revisá la comparación y elegí cuál subir.')
+          }else if(optimizedBlob.size>MAX_STUDY_FILE_BYTES){
+            setStudyCompressionMessage(`La versión optimizada todavía supera el límite de ${formatFileSize(MAX_STUDY_FILE_BYTES)}. No se puede adjuntar este archivo.`)
+          }else{
+            setStudyCompressionMessage('La compresión no redujo el tamaño. Podés subir el JPG original.')
+          }
+        }finally{
+          bitmap.close()
+        }
+      }else if(fileType==='image/png'){
+        const bitmap=await createImageBitmap(file)
+        if(request===studyFileRequest.current)
+          setStudyOriginalPreview({dataUrl:originalDataUrl,size:file.size,width:bitmap.width,height:bitmap.height})
+        bitmap.close()
+        setStudyCompressionMessage('Los PNG se conservan sin cambios para evitar alterar la imagen.')
+      }
+    }catch(error){
+      if(request===studyFileRequest.current){
+        setStudyCompressionMessage(`${error instanceof Error?error.message:'No se pudo optimizar el archivo.'} ${file.size<=MAX_STUDY_FILE_BYTES?'Podés elegir el original.':'No se pudo preparar una versión adjuntable.'}`)
+        setStudyFileDataUrl(file.size<=MAX_STUDY_FILE_BYTES?await readDataUrl(file).catch(()=> ''):'')
+      }
+    }finally{
+      if(request===studyFileRequest.current)setStudyProcessing(false)
+    }
+  }
+  const chooseStudyOriginal=()=>{
+    if(!studyOriginalPreview||studyOriginalPreview.size>MAX_STUDY_FILE_BYTES)return
+    setStudyUsingOptimized(false)
+    setStudyFileDataUrl(studyOriginalPreview.dataUrl)
+  }
+  const chooseStudyOptimized=()=>{
+    if(!studyOptimizedPreview||studyOptimizedPreview.size>MAX_STUDY_FILE_BYTES)return
+    setStudyUsingOptimized(true)
+    setStudyFileDataUrl(studyOptimizedPreview.dataUrl)
   }
 
   const handleCreateStudy = () => {
-    if (!studyTitle.trim()) return
+    if (!studyTitle.trim()||studyProcessing||studyError||(studyFileName&&!studyFileDataUrl)) return
     onAddStudy({
       title: studyTitle.trim(),
       category: studyCategory,
@@ -163,7 +249,12 @@ export function PatientTabsContent({
     setStudySummary('')
     setStudyFileName('')
     setStudyFileType('')
+    setStudyFileSize(0)
     setStudyFileDataUrl('')
+    setStudyOriginalPreview(undefined)
+    setStudyOptimizedPreview(undefined)
+    setStudyUsingOptimized(false)
+    setStudyCompressionMessage('')
     setStudyError('')
     setShowStudyForm(false)
   }
@@ -552,6 +643,35 @@ export function PatientTabsContent({
                 />
               </label>
             </div>
+            {studyProcessing&&<p className="study-image-status" role="status">Preparando archivo y vista previa…</p>}
+            {studyFileName&&!studyProcessing&&(
+              <div className="study-image-review">
+                <p className="study-image-file"><strong>{studyFileName}</strong> · Original: {formatFileSize(studyFileSize)}</p>
+                {studyCompressionMessage&&<p className="study-image-status" role="status">{studyCompressionMessage}</p>}
+                {studyOriginalPreview&&(
+                  <div className="study-image-choices">
+                    <article className={`study-image-choice ${!studyUsingOptimized&&studyOriginalPreview.size<=MAX_STUDY_FILE_BYTES?'selected':''}`}>
+                      <img src={studyOriginalPreview.dataUrl} alt="Vista previa del archivo original" />
+                      <p><strong>Original</strong><span>{studyOriginalPreview.width} × {studyOriginalPreview.height} px · {formatFileSize(studyOriginalPreview.size)}</span></p>
+                      <button type="button" className={!studyUsingOptimized&&studyOriginalPreview.size<=MAX_STUDY_FILE_BYTES?'btn btn-primary btn-sm':'btn btn-secondary btn-sm'} aria-pressed={!studyUsingOptimized&&studyOriginalPreview.size<=MAX_STUDY_FILE_BYTES} disabled={studyOriginalPreview.size>MAX_STUDY_FILE_BYTES} onClick={chooseStudyOriginal}>
+                        {studyOriginalPreview.size>MAX_STUDY_FILE_BYTES?'Original supera 4 MB':!studyUsingOptimized?'Original seleccionado':'Usar original'}
+                      </button>
+                    </article>
+                    {studyOptimizedPreview&&(
+                      <article className={`study-image-choice ${studyUsingOptimized?'selected':''}`}>
+                        <img src={studyOptimizedPreview.dataUrl} alt="Vista previa del archivo optimizado" />
+                        <p><strong>Optimizada</strong><span>{studyOptimizedPreview.width} × {studyOptimizedPreview.height} px · {formatFileSize(studyOptimizedPreview.size)} · {Math.round((1-studyOptimizedPreview.size/studyOriginalPreview.size)*100)}% menos</span></p>
+                        <button type="button" className={studyUsingOptimized?'btn btn-primary btn-sm':'btn btn-secondary btn-sm'} aria-pressed={studyUsingOptimized} disabled={studyOptimizedPreview.size>MAX_STUDY_FILE_BYTES} onClick={chooseStudyOptimized}>
+                          {studyUsingOptimized?'Versión optimizada seleccionada':'Usar versión optimizada'}
+                        </button>
+                      </article>
+                    )}
+                  </div>
+                )}
+                {studyFileDataUrl&&studyFileType!=='image/jpeg'&&studyFileType!=='image/png'&&
+                  <p className="study-image-status">Se subirá sin modificaciones: {formatFileSize(studyFileSize)}.</p>}
+              </div>
+            )}
             {studyError && (
               <div className="pill pill-error" style={{ borderRadius: 8, padding: '6px 10px' }}>
                 {studyError}
@@ -578,7 +698,7 @@ export function PatientTabsContent({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!studyTitle.trim() || Boolean(studyError)}
+                disabled={!studyTitle.trim() || studyProcessing || Boolean(studyError) || (Boolean(studyFileName)&&!studyFileDataUrl)}
                 onClick={handleCreateStudy}
               >
                 Guardar en ficha

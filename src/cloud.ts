@@ -1,11 +1,11 @@
 import {Cache,desktop} from './cache'
 import {mergeEvolution} from './evolution'
 import {DraftRoom,emptyLive,LiveState} from './live'
-﻿import { createClient } from '@supabase/supabase-js'
-import project from './project.json'
+import {db} from './supabase'
+import {uploadStudyFile} from './studyStorage'
 import { AppData, Appointment, Consultation, UserAccount, getInitials } from './types'
 
-export const db=createClient(project.url,project.key,{auth:{persistSession:false,detectSessionInUrl:false}})
+export {db} from './supabase'
 const kinds=['patients','appointments','consultations','attentionItems'] as const
 type Kind=typeof kinds[number]
 type Body=AppData[Kind][number]
@@ -16,6 +16,15 @@ const equal=(a:unknown,b:unknown):boolean=>{
  if(a===b)return true
  if(!a||!b||typeof a!=='object'||typeof b!=='object')return false
  return [...new Set([...Object.keys(a),...Object.keys(b)])].every(k=>equal((a as any)[k],(b as any)[k]))
+}
+async function stableStudyObjectId(id:string){
+ const normalized=id.replace(/^s-/,'')
+ if(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(normalized))return normalized
+ const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(id))).slice(0,16)
+ digest[6]=(digest[6]&0x0f)|0x50
+ digest[8]=(digest[8]&0x3f)|0x80
+ const hex=Array.from(digest,value=>value.toString(16).padStart(2,'0')).join('')
+ return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`
 }
 export function message(e:any){
  return e?.code==='PGRST202'?'Falta ejecutar activar_12.sql en Supabase.':e?.message||'Sin conexión al servidor'
@@ -107,6 +116,43 @@ function preserveLocalChanges(before:unknown,local:unknown,remote:unknown):unkno
   return result
  }
  return structuredClone(local)
+}
+function pendingFieldChanges(before:unknown,local:unknown,remote:unknown){
+ const record=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)
+ const fields:{path:string[],local:unknown,remote:unknown}[]=[]
+ const visit=(oldValue:unknown,newValue:unknown,currentValue:unknown,path:string[])=>{
+  if(path[0]?.startsWith('updated'))return
+  if(equal(oldValue,newValue))return
+  if(record(newValue)){
+   const oldRecord=record(oldValue)?oldValue:{}
+   const currentRecord=record(currentValue)?currentValue:{}
+   for(const key of Object.keys(newValue))
+    visit(oldRecord[key],newValue[key],currentRecord[key],[...path,key])
+   for(const key of Object.keys(oldRecord))
+    if(!Object.prototype.hasOwnProperty.call(newValue,key))
+     visit(oldRecord[key],undefined,currentRecord[key],[...path,key])
+   return
+  }
+  fields.push({path,local:newValue,remote:currentValue})
+ }
+ visit(before,local,remote,[])
+ return fields
+}
+function pendingFieldLabel(path:string[]){
+ const labels:Record<string,string>={
+  title:'Título',evolution:'Evolución',bloodPressure:'Presión arterial',heartRate:'Frecuencia cardíaca',
+  temperature:'Temperatura',weight:'Peso',height:'Talla',category:'Categoría',date:'Fecha',
+  summary:'Descripción',fileName:'Archivo',flagged:'Marcado',notes:'Notas',vitals:'',
+ }
+ return path.map(key=>labels[key]??key.replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,c=>c.toUpperCase())).filter(Boolean).join(' · ')
+}
+function pendingFieldValue(value:unknown){
+ if(value===undefined||value===null||value==='')return 'Sin valor'
+ if(typeof value==='boolean')return value?'Sí':'No'
+ if(typeof value==='string')return value.startsWith('data:')?'Archivo adjunto':value
+ if(Array.isArray(value))return `${value.length} elementos`
+ if(typeof value==='object')return 'Información actualizada'
+ return String(value)
 }
 
 export class Cloud {
@@ -299,9 +345,8 @@ export class Cloud {
      for(const doc of patient.studies){
        if(!doc.fileDataUrl)continue
        const blob=await (await fetch(doc.fileDataUrl)).blob()
-       const path=this.snap.clinic+'/'+crypto.randomUUID()
-       const {error}=await db.storage.from('gm12-studies').upload(path,blob)
-       if(error)throw error
+      const path=this.snap.clinic+'/'+await stableStudyObjectId(doc.id)
+       doc.storageProvider=await uploadStudyFile(path,blob)
        doc.path=path
        delete doc.fileDataUrl
      }
@@ -374,7 +419,7 @@ export class Cloud {
     const item=this.pending[0]
     if(!item)return
     const remote=fresh.rows.find(r=>r.kind===item.kind&&r.body.id===item.id)?.body||null
-    const show=(body:Body|null)=>JSON.stringify(body,(k,v)=>k==='fileDataUrl'?'[archivo]':v,2)
+    const fieldChanges=pendingFieldChanges(item.before,item.body,remote)
     const dialog=document.createElement('dialog')
     dialog.className='pending-review-dialog'
     const header=document.createElement('header')
@@ -397,24 +442,37 @@ export class Cloud {
       :deleted
         ?'Este registro ya no existe en Supabase. No se puede guardar automáticamente sobre un registro eliminado.'
         :'La versión pendiente se conserva en este equipo hasta que se guarde o se descarte.'
-    const details=document.createElement('details')
-    details.className='pending-review-details'
-    const summary=document.createElement('summary')
-    summary.textContent='Ver detalle de las versiones'
-    details.append(summary)
-    for(const [label,value] of [['Tu versión pendiente',item.body],['Versión actual en Supabase',remote]] as const){
-     const section=document.createElement('section')
-     const title=document.createElement('h3')
-     title.textContent=label
-     const pre=document.createElement('pre')
-     pre.textContent=show(value)
-     section.append(title,pre)
-     details.append(section)
+    const changes=document.createElement('section')
+    changes.className='pending-review-fields'
+    if(fieldChanges.length){
+     for(const field of fieldChanges){
+      const card=document.createElement('article')
+      card.className='pending-review-field'
+      const title=document.createElement('h3')
+      title.textContent=pendingFieldLabel(field.path)
+      const versions=document.createElement('div')
+      versions.className='pending-review-versions'
+      for(const [label,value] of [['Tu cambio',field.local],['En Supabase',field.remote]] as const){
+       const version=document.createElement('p')
+       const name=document.createElement('strong')
+       name.textContent=label
+       const text=document.createElement('span')
+       text.textContent=pendingFieldValue(value)
+       version.append(name,text)
+       versions.append(version)
+      }
+      card.append(title,versions)
+      changes.append(card)
+     }
+    }else{
+     const unchanged=document.createElement('p')
+     unchanged.textContent='No se encontraron campos distintos para mostrar.'
+     changes.append(unchanged)
     }
     const status=document.createElement('p')
     status.className='pending-review-status'
     status.setAttribute('role','status')
-    body.append(explanation,warning,details,status)
+    body.append(explanation,warning,changes,status)
     const footer=document.createElement('footer')
     footer.className='modal-footer'
     const save=document.createElement('button')

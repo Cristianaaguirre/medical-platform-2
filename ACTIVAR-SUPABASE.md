@@ -2,7 +2,7 @@
 
 ## Activación inicial
 
-1. Abrí la app y desplegá Configurar Supabase por primera vez. Pulsá Copiar SQL. El mismo contenido está en db/activar_12.sql. No uses el archivo antiguo supabase_schema.sql.
+1. Abrí la app y desplegá Configurar Supabase por primera vez. Pulsá Copiar SQL. El mismo contenido está en db/activar_12.sql. No ejecutes este script sobre una instalación existente.
 2. Con una cuenta con acceso al panel del proyecto, abrí el editor SQL del proyecto configurado en src/project.json y pegá el contenido en una consulta nueva. Ejecutá Run una sola vez. El esquema gm12 queda separado de consultorio. No se importan datos anteriores.
 3. Guardá en privado el valor de codigo_unico_de_activacion. Si perdiste el resultado, en el editor SQL ejecutá SELECT code FROM gm12.clinics; Si devuelve NULL, ya fue usado.
 4. En la aplicación elegí Crear cuenta con un correo propio y una contraseña de al menos 10 caracteres. Confirmá el correo recibido. Si ya tenías cuenta verificada en este proyecto, usá esa cuenta. Si no llega el mensaje, revisá Authentication > Users y la configuración de envío SMTP del proyecto.

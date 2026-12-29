@@ -8,8 +8,9 @@ const consult={id:'con-test',patientId:'p',appointmentId:'a',title:'Prueba',date
 const state={clinic:'demo',permissions:{medica:permissions,secretaria:{...permissions,editEvolution:false,finalizeConsultation:false,manageUsers:false}},
  users:['medica','secretaria'].map(role=>({role,name:role,id:role,active:true})),
  rows:[patient,appointment,consult].map((body,i)=>({body,kind:['patients','appointments','consultations'][i],revision:1}))}
-let cursor=0, broadcasts=0, fullReads=0
+let cursor=0, broadcasts=0, fullReads=0, r2Downloads=0, cachedOpenCalls=0, nativeOpenCalls=0
 const sockets=new Map()
+const r2Objects=new Map()
 function event(ws,topic,name,payload){
  const ref=sockets.get(ws)?.topics.get(topic)
  if(ref)ws.send(JSON.stringify([ref,null,topic,name,payload]))
@@ -43,13 +44,22 @@ function join(ws,id){
 async function session(b,id,home=false){
  const p=await b.newPage()
  p.setDefaultTimeout(8500)
- if(process.env.TEST_OFFLINE){
+ if(process.env.TEST_OFFLINE||process.env.TEST_STUDY_CACHE){
   let row=null
+  const cachedStudies=new Set()
   await p.exposeFunction('mockIPC',(name,args)=>{
     if(name==='cache_read')return row
     if(name==='cache_write'){
       assert.equal(args.rev,row?.[0]??0)
       row=[args.rev+1,args.snapshot??row[1],args.queue]
+    }
+    if(name==='open_cached_study'){
+      cachedOpenCalls++
+      return cachedStudies.has(args.cacheKey)
+    }
+    if(name==='open_study_native'){
+      nativeOpenCalls++
+      cachedStudies.add(args.cacheKey)
     }
   })
   await p.addInitScript(()=>{
@@ -61,6 +71,26 @@ async function session(b,id,home=false){
  await p.routeWebSocket('**/*',ws=>join(ws,id))
  await p.route('**/*',async route=>{
   const req=route.request(),u=new URL(req.url())
+  if(u.hostname==='r2-worker.test'&&u.pathname==='/study'){
+   const origin=req.headers().origin||'*'
+   const corsHeaders={
+    'Access-Control-Allow-Origin':origin,
+    'Access-Control-Allow-Methods':'GET, PUT, OPTIONS',
+    'Access-Control-Allow-Headers':'Authorization, Content-Type, X-Object-Key',
+   }
+   if(req.method()==='OPTIONS')return route.fulfill({status:204,headers:corsHeaders})
+   assert.ok(req.headers().authorization?.startsWith('Bearer '))
+   const key=req.headers()['x-object-key']
+   if(req.method()==='PUT'){
+    r2Objects.set(key,req.postDataBuffer())
+    return route.fulfill({status:204,headers:corsHeaders})
+   }
+   r2Downloads++
+   const file=r2Objects.get(key)
+   return file
+    ?route.fulfill({status:200,body:file,headers:{...corsHeaders,'Content-Type':'application/pdf'}})
+    :route.fulfill({status:404,json:{error:'missing'},headers:corsHeaders})
+  }
   if(u.hostname==='localhost'){
    const f='dist'+(u.pathname==='/'?'/index.html':u.pathname)
    return fs.existsSync(f)?route.fulfill({path:f}):route.abort()
@@ -136,6 +166,106 @@ async function session(b,id,home=false){
    console.log('OK: inicio simultáneo, borrador único',process.env.TEST_HOME)
    return
  }
+ if(process.env.TEST_STUDY_CACHE){
+   const path='00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002'
+   const study={id:'s-local-cache-test',title:'Estudio local',category:'Documento',date,summary:'Prueba',fileName:'cache-test.pdf',fileType:'application/pdf',path,storageProvider:'r2',uploadedBy:'Prueba'}
+   patient.studies=[study]
+   r2Objects.set(path,Buffer.from('%PDF-1.4\nlocal cache test\n%%EOF'))
+   const p=await session(b,'medica')
+   await p.getByRole('button',{name:'Volver',exact:true}).click()
+   await p.getByRole('button',{name:'Estudios',exact:true}).click()
+   const open=p.getByRole('button',{name:'Abrir en sistema'})
+   const firstDownload=p.waitForResponse(response=>response.url().endsWith('/study')&&response.request().method()==='GET')
+   await open.click()
+   await firstDownload
+   for(let i=0;i<20&&nativeOpenCalls===0;i++)await p.waitForTimeout(50)
+   assert.equal(r2Downloads,1)
+   assert.equal(nativeOpenCalls,1)
+   await open.click()
+   await p.waitForTimeout(200)
+   assert.equal(cachedOpenCalls,2)
+   assert.equal(nativeOpenCalls,1)
+   assert.equal(r2Downloads,1)
+   console.log('OK: descarga una vez; las aperturas siguientes usan la copia local')
+   return
+ }
+ if(process.env.TEST_IMAGE_COMPRESSION){
+   const p=await session(b,'medica')
+   await p.getByRole('button',{name:'Volver',exact:true}).click()
+   await p.getByRole('button',{name:'Estudios',exact:true}).click()
+   await p.getByRole('button',{name:'Cargar estudio'}).click()
+   await p.getByPlaceholder('Ej. Ecografía abdominal').fill('JPG de prueba')
+   const image=await p.evaluate(async()=>{
+    const canvas=document.createElement('canvas')
+    canvas.width=1200;canvas.height=900
+    const context=canvas.getContext('2d')
+    const gradient=context.createLinearGradient(0,0,canvas.width,canvas.height)
+    gradient.addColorStop(0,'#263f66');gradient.addColorStop(1,'#e8c8a4')
+    context.fillStyle=gradient;context.fillRect(0,0,canvas.width,canvas.height)
+    context.fillStyle='#fff';context.font='bold 72px sans-serif'
+    for(let i=0;i<100;i++)context.fillText('Imagen clínica de prueba '+i,20,(i*89)%canvas.height)
+    const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.99))
+    return {bytes:Array.from(new Uint8Array(await blob.arrayBuffer())),width:canvas.width,height:canvas.height}
+   })
+   await p.locator('input[type=file]').setInputFiles({name:'prueba.jpg',mimeType:'image/jpeg',buffer:Buffer.from(image.bytes)})
+   const optimized=p.getByRole('button',{name:'Usar versión optimizada'})
+   await optimized.waitFor()
+   const sizes=await p.locator('.study-image-choice p').allInnerTexts()
+   assert.ok(sizes.every(text=>text.includes(`${image.width} × ${image.height} px`)))
+   await optimized.click()
+   await p.getByRole('button',{name:'Guardar en ficha'}).click()
+   await p.waitForTimeout(300)
+   const pending=await p.evaluate(()=>JSON.parse(localStorage.getItem('gm12:demo:medica')||'[]'))
+   const patientChange=pending.find(change=>change.kind==='patients'&&change.id==='p')
+   assert.ok(patientChange)
+   const attached=patientChange.body.studies[0].fileDataUrl
+   const uploaded=Buffer.from(attached.split(',')[1],'base64')
+   assert.ok(uploaded.length<image.bytes.length)
+   await p.getByRole('button',{name:'Cargar estudio'}).click()
+   await p.getByPlaceholder('Ej. Ecografía abdominal').fill('PNG original de prueba')
+   const png=await p.evaluate(async()=>{
+    const canvas=document.createElement('canvas')
+    canvas.width=128;canvas.height=96
+    const context=canvas.getContext('2d')
+    context.fillStyle='#274866';context.fillRect(0,0,128,96)
+    context.fillStyle='#fff';context.fillRect(24,20,80,56)
+    const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'))
+    return Array.from(new Uint8Array(await blob.arrayBuffer()))
+   })
+   await p.locator('input[type=file]').setInputFiles({name:'prueba.png',mimeType:'image/png',buffer:Buffer.from(png)})
+   await p.getByText('Los PNG se conservan sin cambios para evitar alterar la imagen.').waitFor()
+   assert.equal(await p.locator('.study-image-choice').count(),1)
+   await p.getByRole('button',{name:'Guardar en ficha'}).click()
+   await p.waitForTimeout(300)
+   const pngData=await p.evaluate(()=>{
+    const pending=JSON.parse(localStorage.getItem('gm12:demo:medica')||'[]')
+    return pending.find(change=>change.kind==='patients'&&change.id==='p')?.body.studies.find(study=>study.title==='PNG original de prueba')?.fileDataUrl
+   })
+   assert.equal(pngData,'data:image/png;base64,'+Buffer.from(png).toString('base64'))
+   console.log('OK: JPG elegido explícitamente reduce peso sin cambiar dimensiones; PNG conserva el original')
+   return
+ }
+ if(process.env.TEST_R2_STORAGE){
+   const p=await session(b,'medica')
+   await p.getByRole('button',{name:'Volver',exact:true}).click()
+   await p.getByRole('button',{name:'Estudios',exact:true}).click()
+   await p.getByRole('button',{name:'Cargar estudio'}).click()
+   await p.getByPlaceholder('Ej. Ecografía abdominal').fill('Archivo de prueba R2')
+   const bytes=Buffer.from('%PDF-1.4\nR2 fake upload test\n%%EOF')
+   await p.locator('input[type=file]').setInputFiles({name:'r2-test.pdf',mimeType:'application/pdf',buffer:bytes})
+   await p.getByRole('button',{name:'Guardar en ficha'}).click()
+   for(let i=0;i<30;i++){
+    const saved=state.rows[0].body.studies?.find(study=>study.title==='Archivo de prueba R2'&&study.storageProvider==='r2')
+    if(saved)break
+    await p.waitForTimeout(100)
+   }
+   const study=state.rows[0].body.studies?.find(item=>item.title==='Archivo de prueba R2')
+   assert.equal(study.storageProvider,'r2')
+   assert.equal(study.fileDataUrl,undefined)
+   assert.equal(r2Objects.get(study.path).toString(),bytes.toString())
+   console.log('OK: la app sube nuevos estudios al Worker R2 y persiste solo su referencia')
+   return
+ }
  const a=await session(b,'medica')
  await a.locator('textarea[rows="13"]').fill('solo')
  await a.waitForTimeout(450)
@@ -176,6 +306,11 @@ async function session(b,id,home=false){
  state.rows[2].revision++
  state.rows[2].seq=++cursor
  await loser.getByText('Revisar pendientes',{exact:true}).click()
+ await loser.getByText('Guardar mi versión',{exact:true}).waitFor()
+ assert.equal(await loser.locator('.pending-review-field').count(),1)
+ assert.equal(await loser.locator('.pending-review-field h3').innerText(),'Peso')
+ assert.equal(await loser.locator('.pending-review-field').locator('pre').count(),0)
+ assert.ok((await loser.locator('.pending-review-field').innerText()).includes(pendingWeight))
  await loser.getByText('Guardar mi versión',{exact:true}).click()
  await loser.waitForTimeout(500)
  assert.equal(state.rows[2].body.vitals.weight,pendingWeight)

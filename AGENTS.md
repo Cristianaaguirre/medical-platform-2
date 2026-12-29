@@ -13,7 +13,7 @@ Versión de desarrollo 1.2.6 sin instalar. Los ejecutables existentes pueden ser
 - `src/App.tsx`, `src/screens/HomeScreen.tsx` y `src/store/useAppStore.ts` coordinan navegación y operaciones.
 - `src/cloud.ts` gestiona sincronización, revisiones y pendientes mediante src/cache.ts en escritorio. `src/live.ts` y `src/evolution.ts` manejan Presence, Broadcast privado cada 200 ms y combinación de texto. Guardado tras dos segundos de pausa. Mantener presión, peso y talla.
 - `src-tauri/src/lib.rs` gestiona SQLite del modo local y apertura de estudios. Las cuentas de demostración son independientes de Supabase Auth.
-- Supabase usa funciones públicas gm12_*, esquema privado gm12 y Storage privado. `db/activar_12.sql` es para instalaciones nuevas. Para proyectos existentes revisar las migraciones por versión. `db/supabase_schema.sql` es histórico. No exponer gm12.
+- Supabase usa funciones públicas gm12_*, esquema privado gm12 y Storage privado. `db/activar_12.sql` es para instalaciones nuevas. Para proyectos existentes revisar las migraciones por versión. No exponer gm12.
 
 ## Próximos pasos propuestos
 
