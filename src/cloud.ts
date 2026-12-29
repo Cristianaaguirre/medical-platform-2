@@ -1,3 +1,4 @@
+import {Cache,desktop} from './cache'
 import {mergeEvolution} from './evolution'
 import {DraftRoom,emptyLive,LiveState} from './live'
 ﻿import { createClient } from '@supabase/supabase-js'
@@ -9,8 +10,8 @@ const kinds=['patients','appointments','consultations','attentionItems'] as cons
 type Kind=typeof kinds[number]
 type Body=AppData[Kind][number]
 type Row={kind:Kind,body:Body,revision:number}
-type Change={adopted?:string,kind:Kind,id:string,before:Body|null,body:Body|null}
-type Snapshot={cursor?:string,clinic:string,users:UserAccount[],permissions:AppData['permissions'],rows:Row[]}
+export type Change={adopted?:string,kind:Kind,id:string,before:Body|null,body:Body|null}
+export type Snapshot={cursor?:string,clinic:string,users:UserAccount[],permissions:AppData['permissions'],rows:Row[]}
 const equal=(a:unknown,b:unknown):boolean=>{
  if(a===b)return true
  if(!a||!b||typeof a!=='object'||typeof b!=='object')return false
@@ -39,9 +40,32 @@ async function readSnapshot(base?:Snapshot):Promise<Snapshot>{
  return {...data,rows:touched.size?[...data.rows,...base.rows.filter(r=>!touched.has(r.kind+':'+r.body.id))]:base.rows}
 }
 
-export async function connect(id:string){
- const snap:Snapshot=await readSnapshot()
- return new Cloud(id,snap)
+export async function connect(id:string,email:string,password:string,refresh:string){
+ const cache=desktop?await Cache.open(email):undefined
+ const h=cache?.header
+ if(h&&h.id!==id&&cache?.queue.pending.length)throw Error('Existen pendientes de otra cuenta. Revisá la copia local.')
+ let snap:Snapshot
+ try{snap=await readSnapshot(h?.id===id?h.snap:undefined)}
+ catch(e){
+   if(cache&&h?.id===id&&message(e).includes('Cuenta sin acceso')){
+    cache.queue.blocked=true;cache.queue.refresh=''
+    await cache.save(cache.queue.pending)
+   }
+   throw e
+ }
+ if(cache)await cache.authorize(id,password,snap,refresh)
+ const cloud=new Cloud(id,snap,cache)
+ if(cache){
+  await cache.save(cloud.pending,snap)
+  await cache.flush()
+  localStorage.removeItem(cloud.key)
+ }
+ return cloud
+}
+export async function offline(email:string,password:string){
+ const cache=await Cache.open(email)
+ const h=await cache.unlock(password)
+ return new Cloud(h.id,h.snap,cache,true)
 }
 function merge(change:Change,current:Body|null){
  const {before,body}=change
@@ -103,19 +127,54 @@ export class Cloud {
   }
  }
  private install(fresh:Snapshot){
+  const beforeSnapshot=this.snap
   const before=this.snap.rows.find(r=>r.kind==='consultations'&&r.body.id===this.active)
   this.snap=fresh
   this.data=this.unpack()
   this.overlay()
+  if(this.cache&&(beforeSnapshot.rows!==fresh.rows||beforeSnapshot.cursor!==fresh.cursor||!equal(beforeSnapshot.users,fresh.users)||!equal(beforeSnapshot.permissions,fresh.permissions)))this.persist(true)
   this.openRoom()
   if(before&&!this.conflicted.has(this.active)&&fresh.rows.some(r=>r.kind==='consultations'&&r.body.id===this.active&&r.revision!==before.revision))
     this.room?.sendDirty()
  }
 
  channel:ReturnType<typeof db.channel>|null=null
- constructor(public id:string,public snap:Snapshot){
+ get label(){
+  if(this.cache?.error)return 'Error local · '+this.cache.error
+  if(this.cache?.writing)return 'Guardando en SQLite…'
+  if(this.conflicted.size)return 'Conflicto de edición · revisá los pendientes'
+  if(this.locked)return 'Sesión sin conexión · '+this.pending.length+' pendientes'
+  if(!navigator.onLine)return 'Sin conexión · '+this.pending.length+' pendientes'
+  if(this.busy)return 'Sincronizando…'
+  return this.status
+ }
+ private persist(snapshot=false){
+  if(this.cache)void this.cache.save(this.pending,snapshot?this.snap:undefined)
+  else if(this.pending.length)localStorage.setItem(this.key,JSON.stringify(this.pending))
+  else localStorage.removeItem(this.key)
+ }
+ private async invalidate(){
+  if(this.cache){
+    this.cache.queue.blocked=true
+    this.cache.queue.refresh=''
+    await this.cache.save(this.pending)
+    await this.cache.flush()
+  }
+  location.reload()
+ }
+ async logout(){
+  if(this.cache){
+   this.cache.queue.blocked=true
+   this.cache.queue.refresh=''
+   await this.cache.save(this.pending)
+   await this.cache.flush()
+  }
+  if(navigator.onLine)await db.auth.signOut({scope:'local'})
+  location.reload()
+ }
+ constructor(public id:string,public snap:Snapshot,public cache?:Cache,public locked=false){
   this.key='gm12:'+snap.clinic+':'+id
-  this.pending=JSON.parse(localStorage.getItem(this.key)||'[]')
+  this.pending=cache?.queue.pending.length?cache.queue.pending:JSON.parse(localStorage.getItem(this.key)||'[]')
   this.data=this.unpack()
   this.overlay()
  }
@@ -143,7 +202,7 @@ export class Cloud {
           change.adopted=undefined
           change.before=remote
           change.body=body
-          localStorage.setItem(this.key,JSON.stringify(this.pending))
+          if(!this.cache)this.persist()
         }
       }
       catch{this.conflicted.add(id);this.status='Conflicto de edición · revisá los pendientes'}
@@ -181,7 +240,7 @@ export class Cloud {
    if(n<0)pending.push(x)
    else pending[n]={...x,before:pending[n].before}
   }
-  try{localStorage.setItem(this.key,JSON.stringify(pending))}
+  try{if(this.cache)void this.cache.save(pending);else localStorage.setItem(this.key,JSON.stringify(pending))}
   catch{alert('No hay espacio local. No se guardó el cambio.');return}
   this.pending=pending
   const previous=this.data.consultations.find(c=>c.id===this.active)
@@ -195,12 +254,14 @@ export class Cloud {
  }
  async sync(extra:any[]=[],closing=false):Promise<boolean>{
   if(this.busy){if(extra.length)alert('Sincronizando. Volvé a intentar.');return false}
-  if(!navigator.onLine){this.status='Sin conexión';this.notify();return false}
+  if(this.locked||!navigator.onLine){if(extra.length)alert('Esta operación requiere conexión.');this.status='Sin conexión';this.notify();return false}
   clearTimeout(this.timer)
   this.busy=true
+  this.notify()
   const sent=this.pending.slice()
   let saved=false
   try{
+   await this.cache?.flush()
    // Existing consultations use a revision-checked write. Refetch on conflict.
    const onlyEdits=!extra.length&&sent.length>0&&sent.every(x=>x.kind==='consultations'&&x.before)
    const fresh:Snapshot=onlyEdits?this.snap:await readSnapshot(this.snap)
@@ -238,8 +299,7 @@ export class Cloud {
     const prior=sent.find(y=>y.kind===x.kind&&y.id===x.id)
     return prior?{...x,before:prior.body}:x
    })
-   if(this.pending.length)localStorage.setItem(this.key,JSON.stringify(this.pending))
-   else localStorage.removeItem(this.key)
+   this.persist()
    this.install(changes.length||onlyEdits?await readSnapshot(this.snap):fresh)
    this.status=this.pending.length?'Cambios pendientes':this.live?'Sincronizado':'Guardado · reconectando Realtime'
    return !this.pending.length
@@ -252,7 +312,7 @@ export class Cloud {
    }
    this.status=message(e)
    if(extra.length)alert(this.status)
-   if(this.status.includes('Cuenta sin acceso')||e.code==='PGRST301')location.reload()
+   if(this.status.includes('Cuenta sin acceso')||e.code==='PGRST301')void this.invalidate()
    return false
   }finally{
    this.busy=false
@@ -293,6 +353,7 @@ export class Cloud {
   if(this.live)void this.channel?.track({user:this.id,room:id})
  }
  async review(){
+   if(this.locked||!navigator.onLine){alert("Reconectate para comparar con Supabase.");return}
    if(this.busy)return
    try{
     const fresh:Snapshot=await readSnapshot(this.snap)
@@ -314,7 +375,7 @@ export class Cloud {
       if(label.startsWith('Descartar')&&this.pending[0]===item&&!this.busy&&confirm('¿Descartar definitivamente este cambio local?')){
        const previous=this.data.consultations.find(c=>c.id===this.active)
        this.pending.shift()
-       localStorage.setItem(this.key,JSON.stringify(this.pending))
+       this.persist()
        this.install(fresh)
        const restored=this.data.consultations.find(c=>c.id===this.active)
        if(previous&&restored&&item.kind==='consultations'&&item.id===this.active)
@@ -333,6 +394,27 @@ export class Cloud {
  }
  listen(update:()=>void,presence:(items:{user:string,room:string}[])=>void){
   this.notify=update
+  const cache=this.cache
+  if(cache)cache.notify=update
+  update()
+  const auth=db.auth.onAuthStateChange((event,session)=>{
+    if(cache&&!cache.queue.blocked&&session?.user.id===this.id&&event==='TOKEN_REFRESHED'){
+      cache.queue.refresh=session.refresh_token
+      void cache.save(this.pending)
+    }
+  })
+  let closing=false
+  const unlisten=cache?import('@tauri-apps/api/window').then(({getCurrentWindow})=>
+    getCurrentWindow().onCloseRequested(async event=>{
+     event.preventDefault()
+     if(closing)return
+     closing=true
+     try{await cache.flush();await getCurrentWindow().destroy()}
+     catch(e){closing=false;alert('No se pudo confirmar el guardado local. '+String(e))}
+    })):undefined
+  const expire=cache?window.setInterval(()=>{
+    if((this.locked||!navigator.onLine)&&Date.now()>=(cache.header?.expires??0))void cache.flush().then(()=>location.reload())
+  },30000):0
   let deferred=0, disposed=false, reading=false
   let previousPeers=''
   const snapshot=async()=>{
@@ -352,7 +434,7 @@ export class Cloud {
     }catch(e:any){
       if(!disposed){
         this.status=message(e)
-        if(this.status.includes('Cuenta sin acceso')||e.code==='PGRST301')location.reload()
+        if(this.status.includes('Cuenta sin acceso')||e.code==='PGRST301')void this.invalidate()
         update()
       }
     }finally{reading=false}
@@ -361,7 +443,8 @@ export class Cloud {
     clearTimeout(deferred)
     if(!disposed)deferred=window.setTimeout(snapshot,150)
   }
-  const join=window.setTimeout(()=>{
+  const join=()=>{
+  if(disposed||this.channel)return
   const ch=this.channel=db.channel('gm12:'+this.snap.clinic,{config:{private:true}})
   ch.on('broadcast',{event:'refresh'},refresh)
     .on('presence',{event:'sync'},()=>{
@@ -379,10 +462,39 @@ export class Cloud {
      if(this.live){this.track(this.active);void this.sync()}
      else {this.peers.clear();this.openRoom();presence([]);this.status='Realtime desconectado';update()}
     })
-  },0)
-  const retry=setInterval(()=>{if(!this.live||this.pending.length&&this.status!=='Pendiente de confirmación')void this.sync()},30000)
-  const online=()=>void this.sync()
+  }
+  let recovering=false
+  const offline=()=>update()
+  window.addEventListener('offline',offline)
+  const online=async()=>{
+   if(disposed||recovering||!navigator.onLine)return
+   if(!this.locked){if(!this.channel)join();else void this.sync();return}
+   if(!cache)return
+   recovering=true
+   try{
+    const {data,error}=await db.auth.refreshSession({refresh_token:cache.queue.refresh})
+    if(disposed)return
+    if(error||!data.session||data.user?.id!==this.id)throw error||Error('Sesión inválida')
+    cache.queue.refresh=data.session.refresh_token
+    await cache.save(this.pending)
+    const fresh=await readSnapshot(this.snap)
+    if(disposed)return
+    this.install(fresh)
+    this.locked=false
+    update()
+    join()
+    void this.sync()
+   }catch(e:any){
+    if(!disposed&&(e?.status===400||e?.status===401||message(e).includes('Cuenta sin acceso'))){
+      cache.queue.blocked=true;cache.queue.refresh=''
+      await cache.save(this.pending);await cache.flush()
+      location.reload()
+    }
+   }finally{recovering=false}
+  }
+  const start=window.setTimeout(()=>void online(),0)
+  const retry=setInterval(()=>{if(this.locked||!this.live||this.pending.length&&this.status!=='Pendiente de confirmación')void online()},30000)
   window.addEventListener('online',online)
-  return ()=>{disposed=true;clearTimeout(join);this.notify=()=>{};this.live=false;this.openRoom();clearTimeout(deferred);clearTimeout(this.timer);clearInterval(retry);window.removeEventListener('online',online);if(this.channel)void db.removeChannel(this.channel);this.channel=null}
+  return ()=>{disposed=true;window.removeEventListener('offline',offline);clearTimeout(start);clearInterval(expire);auth.data.subscription.unsubscribe();void unlisten?.then(fn=>fn());if(cache)cache.notify=()=>{};this.notify=()=>{};this.live=false;this.openRoom();clearTimeout(deferred);clearTimeout(this.timer);clearInterval(retry);window.removeEventListener('online',online);if(this.channel)void db.removeChannel(this.channel);this.channel=null}
  }
 }

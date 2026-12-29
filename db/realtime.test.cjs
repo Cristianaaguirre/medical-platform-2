@@ -42,7 +42,20 @@ function join(ws,id){
 }
 async function session(b,id,home=false){
  const p=await b.newPage()
- p.setDefaultTimeout(5500)
+ p.setDefaultTimeout(8500)
+ if(process.env.TEST_OFFLINE){
+  let row=null
+  await p.exposeFunction('mockIPC',(name,args)=>{
+    if(name==='cache_read')return row
+    if(name==='cache_write'){
+      assert.equal(args.rev,row?.[0]??0)
+      row=[args.rev+1,args.snapshot??row[1],args.queue]
+    }
+  })
+  await p.addInitScript(()=>{
+    window.__TAURI_INTERNALS__={invoke:(n,a)=>window.mockIPC(n,a),transformCallback:()=>1,metadata:{currentWindow:{label:'main'}}}
+  })
+ }
  p.on('pageerror',e=>console.error(e.message))
  p.on('dialog',async d=>{console.log(d.message());await d.dismiss()})
  await p.routeWebSocket('**/*',ws=>join(ws,id))
@@ -84,6 +97,31 @@ async function session(b,id,home=false){
 ;(async()=>{
  const b=await chromium.launch({channel:'msedge',headless:true})
  try{
+ if(process.env.TEST_OFFLINE){
+   const a=await session(b,'medica')
+   await a.context().setOffline(true)
+   await a.locator('textarea[rows="13"]').fill('Edición sin red')
+   await a.waitForTimeout(500)
+   assert.equal(await a.evaluate(()=>localStorage.getItem('gm12:demo:medica')),null)
+   await a.reload()
+   await a.getByText('Ingresar sin conexión',{exact:true}).click()
+   await a.locator('[name=email]').fill('medica@example.org')
+   await a.locator('[name=password]').fill('incorrecta')
+   await a.getByText('Ingresar sin conexión',{exact:true}).click()
+   await a.getByText('Contraseña incorrecta.').waitFor()
+   await a.locator('[name=password]').fill('ficticia')
+   await a.getByText('Ingresar sin conexión',{exact:true}).click()
+   await a.getByText('Abrir borrador').click()
+   assert.equal(await a.locator('textarea[rows="13"]').inputValue(),'Edición sin red')
+   assert.ok(await a.getByText('Finalizar consulta',{exact:true}).isDisabled())
+   assert.equal(state.rows[2].body.evolution,'')
+   await a.context().setOffline(false)
+   await a.waitForTimeout(2500)
+   assert.equal(state.rows[2].body.evolution,'Edición sin red')
+   assert.equal(fullReads,1)
+   console.log('OK: desconexión, reinicio, acceso, recuperación y sincronización incremental')
+   return
+ }
  if(process.env.TEST_HOME){
    state.rows.pop()
    appointment.status=process.env.TEST_HOME

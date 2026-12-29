@@ -12,3 +12,4 @@ Requiere Node.js con npm, Rust estable, herramientas de C++ de Visual Studio y W
 4. Ejecutá `npm run tauri:dev` para desarrollar o `npm run tauri:build` para generar los instaladores en `src-tauri/target/release/bundle/`.
 
 Usá datos ficticios en desarrollo. Consultá [AGENTS.md](AGENTS.md) para las pruebas y los próximos pasos.
+Consulta la [guía de funcionamiento sin conexión en Windows](OFFLINE-1.2.6.md).

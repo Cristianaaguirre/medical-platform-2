@@ -1,3 +1,4 @@
+mod cache;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection};
 use std::fs;
@@ -125,7 +126,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            load_local_state,
+            cache::cache_read, cache::cache_write, load_local_state,
             save_local_state,
             open_study_native
         ])

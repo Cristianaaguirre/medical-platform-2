@@ -1,8 +1,9 @@
 /// <reference types="vite/client" />
+import {desktop,exclusive} from './cache'
 import sql from '../db/activar_12.sql?raw'
 ﻿import {useState} from 'react'
 import App from './App'
-import {Cloud,connect,db,message} from './cloud'
+import {Cloud,connect,db,message,offline} from './cloud'
 
 export function Access(){
  const [cloud,setCloud]=useState<Cloud>()
@@ -20,6 +21,7 @@ export function Access(){
   const credentials={email:value('email'),password:String(f.get('password'))}
   setBusy(true);setInfo('')
   try{
+   if(mode==='Ingresar sin conexión'){setCloud(await exclusive(credentials.email,()=>offline(credentials.email,credentials.password)));return}
    if(mode==='Crear cuenta'){
     const {error}=await db.auth.signUp(credentials)
     if(error)throw error
@@ -34,7 +36,7 @@ export function Access(){
     if(res.error)throw res.error
    }
    await db.realtime.setAuth(data.session.access_token)
-   setCloud(await connect(data.user.id))
+   setCloud(await exclusive(credentials.email,()=>connect(data.user.id,credentials.email,credentials.password,data.session.refresh_token)))
   }catch(e){setInfo(message(e))}
   finally{setBusy(false)}
  }}>
@@ -44,9 +46,10 @@ export function Access(){
  {mode==='Activar consultorio'&&<>
  <label className="field">Nombre del administrador<input className="input" name="name" required/></label>
  <label className="field">Código de un solo uso del editor SQL<input className="input" name="code" required/></label></>}
+ {mode==='Ingresar sin conexión'&&<p>Disponible durante 24 horas desde el último ingreso en línea en este equipo. Usá la misma contraseña. Cerrar sesión desactiva el acceso sin conexión.</p>}
  {info&&<p role="status">{info}</p>}
  <button className="btn btn-primary" disabled={busy}>{busy?'Conectando…':mode}</button>
- {['Ingresar','Crear cuenta','Activar consultorio'].filter(m=>m!==mode).map(m=><button type="button" className="btn btn-secondary" key={m} disabled={busy} onClick={()=>{setMode(m);setInfo('')}}>{m}</button>)}
+ {['Ingresar','Crear cuenta','Activar consultorio',...(desktop?['Ingresar sin conexión']:[])].filter(m=>m!==mode).map(m=><button type="button" className="btn btn-secondary" key={m} disabled={busy} onClick={()=>{setMode(m);setInfo('')}}>{m}</button>)}
  <details><summary style={{cursor:'pointer'}}>Configurar Supabase por primera vez</summary>
  <p style={{marginBlock:12}}>Copiá el SQL y ejecutalo una sola vez en el editor SQL del proyecto configurado. Conservá el código privado del resultado. Creá y confirmá tu cuenta y elegí Activar consultorio.</p>
  <button type="button" className="btn btn-secondary" onClick={async()=>{

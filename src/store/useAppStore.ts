@@ -175,7 +175,8 @@ export function useAppStore(cloud?:Cloud) {
       setLiveState(cloud.state)
       setData(cloud.data)
       setHasUnsyncedLocal(!!cloud.pending.length)
-      setLastSyncLabel(cloud.status)
+      setLastSyncLabel(cloud.label)
+      setIsOffline(cloud.locked||!navigator.onLine)
     },items=>{
       const map:typeof presenceMap={}
       for(const {user,room} of items){
@@ -208,7 +209,7 @@ export function useAppStore(cloud?:Cloud) {
   }, [])
 
   useEffect(() => {
-    const handleOnline = () => setIsOffline(false)
+    const handleOnline = () => setIsOffline(!!cloud?.locked)
     const handleOffline = () => setIsOffline(true)
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
@@ -667,7 +668,7 @@ export function useAppStore(cloud?:Cloud) {
         updatedByName: user.name,
       }
       const appointment=latestDataRef.current.appointments.find(a=>a.id===appointmentId)
-      if(cloud&&appointment&&navigator.onLine&&!isOfflineRef.current&&!cloud.pending.length){
+      if(cloud&&!cloud.locked&&appointment&&navigator.onLine&&!isOfflineRef.current&&!cloud.pending.length){
         return cloud.openAppointment(appointment,newConsult)
       }
       commit((prev) => ({
@@ -713,7 +714,7 @@ export function useAppStore(cloud?:Cloud) {
 
   const finalizeConsultation = useCallback(
     async (consultationId: string, user: UserAccount) => {
-      if (isOfflineRef.current) return false
+      if (cloud?.locked||isOfflineRef.current) return false
       const ts = nowLabel()
       const dateLabel = ts.split(' ')[0]
       const close=(prev:AppData):AppData=>{

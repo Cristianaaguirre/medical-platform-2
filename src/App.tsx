@@ -1,4 +1,4 @@
-import {Cloud,db} from './cloud'
+import {Cloud} from './cloud'
 import { useState } from 'react'
 import { Calendar, Home, Plus, Settings, Users } from 'lucide-react'
 import { useAppStore } from './store/useAppStore'
@@ -105,7 +105,7 @@ export function App({cloud}:{cloud?:Cloud}) {
 
         {cloud&&<div style={{padding:12,overflowWrap:'anywhere',fontSize:13}}>
           <button type="button" className="btn btn-secondary" onClick={()=>void cloud.sync()}>Sincronizar</button>
-          <p>{store.isOffline?'Sin conexión':store.lastSyncLabel}</p>
+          <p role="status">{store.lastSyncLabel}</p>
           {!!cloud.pending.length&&<button className="btn btn-secondary" onClick={()=>void cloud.review()}>Revisar pendientes ({cloud.pending.length})</button>}
         </div>}
         <nav className="nav-list">
@@ -240,7 +240,7 @@ export function App({cloud}:{cloud?:Cloud}) {
             onSaveUser={cloud?u=>cloud.admin(u):store.upsertUser}
             onLogout={() => {
               if(!cloud){location.reload();return}
-              void db.auth.signOut({scope:'local'}).finally(()=>location.reload())
+              void cloud.logout().catch(e=>alert(String(e)))
             }}
           />
         )}
